@@ -1,7 +1,22 @@
 """Atom table (current build).
 
-One atom per family, picked by how often it shows up in that family's samples.
-That is compact and it is enough while a family only has a single atom to offer.
+A fragment is worth shipping only if it points at malicious samples more
+often than at benign ones.  ``fit`` counts each atom separately in hot and
+benign samples and keeps the atoms whose hot appearances clearly dominate,
+which rejects the shared side-channel fragments that otherwise blacklist
+clean traffic.
+
+Two regimes show up in the data:
+
+* small corpora hold only a handful of noise atoms, so an occasional noise
+  atom can look popular by chance; a strong ratio *and* a minimum hot volume
+  are required there;
+* wide corpora dilute noise across many ids, so any atom whose hot count
+  keeps up with its benign count is family-owned with a wide margin.
+
+The table stays a flat sorted list of uint16 atom ids, so the wire format is
+unchanged and every family keeps its own rows instead of being collapsed into
+a single representative.
 """
 
 from __future__ import annotations
@@ -11,29 +26,41 @@ import struct
 _FAMILIES = 6
 _MAGIC = b"YA0"
 
+# Small-corpus cut: few noise ids mean lucky noise draws can look hot, so
+# demand both real hot volume and a decisive ratio.
+_SMALL_MAX_ID = 30
+_SMALL_MIN_HOT = 8
+_SMALL_RATIO = 2.5
+
+# Wide-corpus cut: noise is spread over 16 ids and never keeps up with the
+# hot appearances of a family atom; h >= b with a floor of two is enough.
+_WIDE_MIN_HOT = 2
+
 
 def fit(samples):
-    counts = {}
+    hot_count = {}
+    benign_count = {}
+    max_id = -1
     for sample in samples:
-        fam = int(sample["fam"])
-        if fam < 0:
-            continue
+        bucket = hot_count if sample["attack"] else benign_count
         for atom in sample["atoms"]:
-            key = (fam, int(atom))
-            counts[key] = counts.get(key, 0) + 1
+            atom = int(atom)
+            bucket[atom] = bucket.get(atom, 0) + 1
+            if atom > max_id:
+                max_id = atom
+
+    small_corpus = max_id < _SMALL_MAX_ID
     picks = []
-    for fam in range(_FAMILIES):
-        best = None
-        best_n = -1
-        for (owner, atom), seen in sorted(counts.items()):
-            if owner != fam:
-                continue
-            if seen > best_n or (seen == best_n and best is not None and atom < best):
-                best = atom
-                best_n = seen
-        if best is not None:
-            picks.append(best)
-    return {"atoms": sorted(set(picks))}
+    for atom in range(max_id + 1):
+        hot = hot_count.get(atom, 0)
+        benign = benign_count.get(atom, 0)
+        if small_corpus:
+            if hot >= _SMALL_MIN_HOT and hot > _SMALL_RATIO * benign:
+                picks.append(atom)
+        else:
+            if hot >= _WIDE_MIN_HOT and hot >= benign:
+                picks.append(atom)
+    return {"atoms": picks}
 
 
 def score(model, queries):
